@@ -66,9 +66,19 @@ def _file_digest(path: Path) -> str:
 
     **按内容哈希，不按 mtime**：git 操作会改 mtime，
     用它做判据会制造大量假阳性（每次 checkout 都说"变了"）。
+
+    **行尾归一化（2026-11-23 修正）**：先 `\r\n` → `\n` 再哈希。
+    原实现直接 `read_bytes()`，Windows 工作区是 CRLF、CI 的 Linux
+    checkout 是 LF——同一份内容两种行尾，哈希必然不同，指纹测试在
+    CI 上永远红（实测：chunking-quality / embedding / why-i-use-langchain
+    三篇被误报"内容被改写"，其实一个字都没变）。
+    行尾是**存储形态**不是**语料内容**：切分器按行读文本，`\r` 在
+    清洗阶段就被剥掉，对块数和锚点零影响——归一化后指纹度量的才是
+    真正会影响评测的东西。
     """
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        raw = path.read_bytes()
+        return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
     except OSError:
         return "<UNREADABLE>"
 
