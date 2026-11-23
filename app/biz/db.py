@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from pathlib import Path
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -22,6 +23,33 @@ from sqlalchemy.ext.asyncio import (
 
 DB_URL_ENV = "BIZ_DB_URL"
 POOL_SIZE_ENV = "BIZ_DB_POOL_SIZE"
+
+_BIZ_ENV_PREFIX = "BIZ_"
+
+
+def load_biz_env() -> None:
+    """从项目根目录 .env 只注入 `BIZ_*` 前缀的变量（不存在的不覆盖）。
+
+    为什么不用 `dotenv.load_dotenv` 一把梭：它会把 .env 里**所有**变量
+    （包括 LLM_API_KEY）灌进 os.environ —— tests/test_wiring.py 的
+    「缺 key 必须启动炸」用 `_env_file=None` 排除 .env 文件，但拦不住
+    已经被灌进进程环境的 key，测试就失去了意义。只认 BIZ_ 前缀，
+    是"按需加载"和"不污染他人配置"的边界。
+    """
+    path = Path(__file__).resolve().parents[2] / ".env"
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key.startswith(_BIZ_ENV_PREFIX):
+            continue
+        if key not in os.environ:  # 真实环境变量 > .env，与 pydantic-settings 优先级一致
+            os.environ[key] = value.strip().strip('"').strip("'")
+
 
 # 默认连接池 20：并发测试要同时开 20 个事务（方案文档 §5.1），
 # 池小于并发数时请求会排队等连接 —— 不是死锁，但会让 409 变成慢响应。
@@ -41,6 +69,7 @@ def _int_env(name: str, default: int) -> int:
 @lru_cache(maxsize=1)
 def get_engine() -> AsyncEngine:
     """进程级唯一的 async 引擎。url 缺失时抛错 —— 配置错误挡在启动时。"""
+    load_biz_env()
     url = os.environ.get(DB_URL_ENV, "").strip()
     if not url:
         raise RuntimeError(
@@ -81,5 +110,6 @@ __all__ = [
     "dispose_engine",
     "get_engine",
     "get_sessionmaker",
+    "load_biz_env",
     "reset_db_cache",
 ]

@@ -14,16 +14,20 @@
 # 为什么不用 mysql:8-oracle 之类的变体：无关紧要，8.0+ 才有
 # CHECK 约束与窗口函数；固定小版本号保证团队/CI 拉到同一镜像。
 
+# 凭据走项目根目录的 .env（compose 会自动读它做 ${VAR} 插值）：
+#   BIZ_MYSQL_ROOT_PASSWORD / BIZ_MYSQL_USER / BIZ_MYSQL_PASSWORD
+# 没写 .env 时用 :- 默认值兜底 —— 仅本地演示凭据，生产凭据永远不进仓库。
+
 services:
   mysql:
     image: mysql:8.0
     container_name: biz-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: biz_root_dev   # 仅本地演示容器；生产凭据不进仓库
+      MYSQL_ROOT_PASSWORD: ${BIZ_MYSQL_ROOT_PASSWORD:-biz_root_dev}
       MYSQL_DATABASE: biz_contracts       # 迁移直接跑在这个库上
-      MYSQL_USER: biz
-      MYSQL_PASSWORD: biz_dev
+      MYSQL_USER: ${BIZ_MYSQL_USER:-biz}
+      MYSQL_PASSWORD: ${BIZ_MYSQL_PASSWORD:-biz_dev}
       TZ: Asia/Shanghai                   # 报表按月聚合的月份桶跟本地日历对齐
     ports:
       - "3307:3306"
@@ -36,7 +40,7 @@ services:
       # 显式写出来是防止有人改了全局配置后并发测试悄悄失去代表性
       - --transaction-isolation=REPEATABLE-READ
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ubiz", "-pbiz_dev"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u${BIZ_MYSQL_USER:-biz}", "-p${BIZ_MYSQL_PASSWORD:-biz_dev}"]
       interval: 5s
       timeout: 3s
       retries: 20

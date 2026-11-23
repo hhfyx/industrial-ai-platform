@@ -13,12 +13,17 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from app.biz.db import load_biz_env
 from app.biz.models import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
+
+# BIZ_DB_URL 写在项目根目录 .env；alembic 命令行不会经过 get_engine()，
+# 这里显式加载（只注入 BIZ_* 前缀，不污染 LLM_* 等其他配置链路）。
+load_biz_env()
 
 target_metadata = Base.metadata
 
