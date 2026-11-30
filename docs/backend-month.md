@@ -1,0 +1,103 @@
+# 后端月台账（B1：合同审批模块）
+
+> **本文就是 B1 的验收物**：简历/README/60 秒稿里要用到的每一个数字，都在这张表里带
+> n、口径、复现命令与处理决定。格式沿用 `docs/w14-number-ledger.md`（处理四档：
+> 保留 / 改保守 / 删 / 补测）。
+> 复现命令全部在仓库根目录执行；MySQL 容器前提见各行。
+
+---
+
+## 一、Gate 验收总览（2026-11-30 逐条活体复跑）
+
+| # | 验收项 | 结果 | 复现 |
+| --- | --- | --- | --- |
+| 1 | MySQL 8 容器 healthy（3307），5 表由 `alembic upgrade head` 创建 | ✅ | `docker inspect biz-mysql --format '{{.State.Health.Status}}'` + `docker exec biz-mysql mysql -ubiz -pbiz_dev biz_contracts -e 'SHOW TABLES'` |
+| 2 | 21 条状态机测试（合法/非法 409） | ✅ 21 passed | `.venv\Scripts\python.exe -m pytest tests/test_contract_state.py` |
+| 3 | 真实 API 全链路 draft→submit→approve×2 | ✅ 200/200/200，request_id 回显 | 见 §二 #3 |
+| 4 | **20 并发 approve：恰好 1 成功 + 19×409 + 日志只多 1 条** | ✅ 真实 HTTP 复现：`200x1, 409x19`，logs=2（1 submit + 1 approve） | 见 §二 #4 |
+| 5 | 报表 JSON 聚合 + CSV 导出 | ✅ `Content-Type: text/csv; charset=utf-8` | `GET /api/v2/reports/contracts(.csv)` |
+| 6 | `approval_logs` 留痕（submit/approve 各一条） | ✅ | `SELECT action, actor, from_status, to_status FROM approval_logs` |
+
+---
+
+## 二、数字台账（简历/README 引用的每一个数）
+
+| # | 指标 | 值 | n / 口径 / 配置 | 复现 | 可信度 | 处理 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 全量测试 | **1463 条全绿** | `pytest -q`；含 74 条 biz 专项（DB 测试需容器在跑） | `.venv\Scripts\python.exe -m pytest -q` | 高 | 保留 |
+| 2 | biz 专项测试 | **74 条 / 9.9s** | 8 个文件：状态机 21 + 路由 7 + 并发 4 + 并发证明 6 + 路径 7 + API 契约 8 + v2 鉴权限流 17 + 幂等报表 4 | 上表 #2 同款逐文件跑 | 高 | 保留 |
+| 3 | 全链路时序 | submit(v1) → approve(v2, 仍 pending) → approve(v3, approved) | 两级合同 ≥10 万分；`HT-GATE-001` 实录 | `uvicorn app.main:app --port 8901` + §一 #3 的 5 个 curl | 高 | 保留 |
+| 4 | 20 并发分布 | **200×1 + 409×19**（全部 VERSION_CONFLICT） | 真实 HTTP（PowerShell Start-Job 20 个进程）；非 TestClient 模拟 | `tests/test_approve_concurrency.py::test_concurrent_approve_only_one_wins`（服务内）+ Gate 4 脚本（HTTP 层） | 高 | 保留（两层证据） |
+| 5 | 纯函数测试耗时 | **28 条 / 0.16s** | 无 DB、无网络；状态机 21 + 路由 7 | `.venv\Scripts\python.exe -m pytest tests/test_contract_state.py tests/test_approval_rules.py -v --no-header` | 高 | 保留 |
+| 6 | 表数 / 迁移 | 5 表 + alembic_version；0001 (head) | customers/contracts/approval_nodes/approval_logs/idempotency_keys | `alembic current` + `alembic check`（零漂移） | 高 | 保留 |
+| 7 | 代码量 | service 499 行 / models 219 行 / contracts 路由 158 行 | 方案估的 1200 行总量，实际落点一致 | `Get-Content app\biz\service.py | Measure-Object -Line` | 高 | 保留 |
+| 8 | FK 三连 | 1452 / 1062 / 1451 | 孤儿合同、重复单号、删除被引用客户，全部被 MySQL 原生拒绝 | `tests/test_fk_enforced.py` | 高 | 保留 |
+
+---
+
+## 三、坑清单（每条都有失败证据与修复 commit）
+
+| # | 坑 | 现象 | 根因 | 修复 | commit |
+| --- | --- | --- | --- | --- | --- |
+| 1 | **响应快照早于副作用** | reject 后客户端拿到的节点还是 waiting，DB 里已 skipped | `_skip_waiting_nodes` 排在 `_apply`（落库+快照）之后 | 副作用挪到 `_apply` 前，同事务内 | `9d2d5d6` |
+| 2 | **终态 approve 返回 500** | 对 approved 合同补刀 → `NO_PENDING_NODE(500)` | `_decide_is_last` 跑在状态机之前，终态无 waiting 节点 | `transition()` 合法性探针先行 → 409 | `2acac74` |
+| 3 | **幂等并发裸 500** | 并发同 key 撞唯一约束泄 IntegrityError | docstring 承诺了转 409，代码没写 | `except IntegrityError → 409 IDEMPOTENCY_IN_PROGRESS` | `2acac74` |
+| 4 | **MySQL 1553** | downgrade 报 `needed in a foreign key constraint` | FK 子表外键列依赖的索引不能单独 DROP | 迁移里先 `drop_constraint` 再删索引 | `878fc64` |
+| 5 | **迁移中断残局** | 重跑 downgrade 报 1146 表不存在 | alembic DDL 非事务，首次失败留半残库 | 清库重来 + downgrade 写成可重入顺序 | `878fc64` |
+| 6 | **固定 key 测试残留** | 幂等测试 `replayed_1 is False` 全红 | 库里留着上次跑剩的 idempotency_keys | autouse TRUNCATE 夹具（测试隔离性） | `64a16c9` |
+| 7 | **load_dotenv 污染** | `test_wiring` 缺 key 启动炸的防线失效 | 全量 .env 注入把 LLM_API_KEY 灌进 os.environ | 只注入 `BIZ_*` 前缀（load_biz_env） | `c862194` |
+| 8 | **索引名漂移** | `alembic check` 报 3 处假差异 | `index=True` 默认名 `ix_*` ≠ 迁移自定义名 | 元数据显式声明迁移同名索引 | `878fc64` |
+
+---
+
+## 四、「真并发证明」（面试考点，本模块最值钱的一段）
+
+**问题**：1 成功 19×409 的分布，串行慢速执行同样能产出——怎么证明测试是真的并发？
+
+**答案（三层证据，`tests/test_concurrency_proofs.py` 落地）**：
+
+1. **物理前提**：引擎 `pool_size=25 ≥ 20`，连接不构成排队瓶颈；
+2. **对照实验**：串行逐个用同一 `expected_version` approve，第 2 次也 409——但 message 是
+   「当前 version=2，你提交的是 1」（读到**新**快照）；并发 19 人全是「当前 version=1，
+   你提交的是 1」（读到**同一**瞬间）。message 里的版本差就是重叠执行的铁证；
+3. **原子性旁证**：日志只多 1 条——19 个失败事务全部回滚，只有真事务冲突才有这种分布。
+
+写对照实验时的预期曾被实测打脸（原以为串行第 2 次报 INVALID_STATE_TRANSITION，
+实际报 VERSION_CONFLICT——版本校验先于状态机），如实记录进测试 docstring。
+
+---
+
+## 五、B2 预习（Redis Streams，只读）
+
+- 已读文档目录：`docs/caching.md`（缓存三层）；Streams 目录待建。
+- **预埋判断题（B2 开工前必须能答）**：
+  1. 什么场景**不该**用 Redis Streams：单次请求内的任务编排（用 asyncio 原语）；
+     需要 ACID 跨存储事务（用数据库）；消费组语义用不上的 pub/sub 场景（用 Channel）。
+  2. Streams vs List：Streams 有消费组 + ACK + ID 序，List 只有阻塞弹出。
+  3. 本项目预埋点：Agent 任务队列（`app/api/v2/agent_tasks.py` 目前内存队列），
+     多 worker 横向扩展时才是 Streams 的用武之地——单进程内不引入。
+
+---
+
+## 六、周复盘（11-23~11-29 复验周）
+
+**节奏**：7 天清单全部按「盘点缺口 → 补齐 → 活体验收 → 提交」推进，没有一天是纯文档日——
+每天至少一条活体验收（测试/Gate/真实 HTTP）。
+
+**数字**：基线 1445 → 收官 1463（+18：FK 三连 3、契约 2、路径 7、并发证明 6）；
+8 个 commit（`c862194`/`878fc64`/`64a16c9`/`9d2d5d6`/`2acac74` + 文档）；
+修出 **4 个真 bug**（响应快照早于副作用、终态 500、幂等并发裸 500、1553 downgrade）。
+
+**方法教训**（可迁移到 B2）：
+1. **"已收口"≠"已验证"**：11-20 的模块验收 6 条写着达成，但 reject/cancel/revise
+   三条路径零测试、幂等并发兜底 docstring 与代码不符——文档头说达成不代表每条路径都有证据。
+   复验的第一动作永远是「找没有测试钉住的路径」。
+2. **对照实验比断言更有说服力**：20 并发 1+19 的分布串行也能产出；
+   串行对照实验里 message 的版本差才是重叠执行的铁证。写并发测试时先想"什么结果分布
+   是串行也能给出的"。
+3. **测试隔离是隐蔽炸弹**：固定 key + 残留数据 = 红/绿取决于跑测试的时机。
+   任何依赖"库里恰好干净"的测试都要 autouse 清场。
+4. **文档头可以是错的**：方案 §三说「reject 不动当前节点」，实现与业务语义都不认同——
+   方案是历史记录，裁决写进实现注释与实现记录节，不改方案原文。
+
+**B2 展望**：Redis Streams 接 Agent 任务队列；判断题预埋见 §五。

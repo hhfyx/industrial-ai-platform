@@ -381,3 +381,56 @@ docker-compose.biz.yml            MySQL 8 + 现有 app
 
 **剩下两个缺口都不是「做项目」能补的**：第 5 条要么学 Vue（一周），
 要么在简历里明确写「原生 HTML/CSS/JS 手写，未用框架」；第 8 条纯改简历。
+
+---
+
+## 十一、实现记录（2026-11-30 复验周补记：设计 vs 实现的差异）
+
+> 方案是 11-16 写的，实现是 11-20 落的，11-23~11-29 复验周逐条活体重跑。
+> 本节记「DDL/方案里没写、实现时才撞到」的坑——共 8 条，带修复 commit。
+> 数字台账与复现命令见 `docs/backend-month.md`。
+
+### 11.1 方案说了、实现走样的（以实现为准，方案不改——它是历史记录）
+
+| 方案原文 | 实现差异 | 为什么 |
+| --- | --- | --- |
+| 驱动建议 asyncmy | 实际用 **aiomysql** | venv 里只有 aiomysql；迁移链（`env.py` 的 pymysql 转换）已按 aiomysql 写死。两者 API 兼容层一致，不值得为换而换 |
+| `pool_size=5, max_overflow=10` | 实际 **pool_size=20**（可 env 覆盖） | 并发测试要同时开 20 个事务；池小于并发数时请求排队等连接，409 变慢响应（§八 db.py 注释） |
+| `route_nodes(amount_cents)` | 实际叫 **`plan_nodes`**，返回 `(role,)` 元组而非 `[(seq, role)]` | seq 由调用方 enumerate 分配（建单时生成），规则层不该知道存储细节 |
+| 状态机抛 `InvalidTransition` | 实际抛 **`AppError("INVALID_STATE_TRANSITION", 409)`** | 复用项目统一错误体，调用方按 code 分支而非按异常类分支 |
+| Streamlit 加一个 tab | **未做**（原「不做」清单外，但排期 Day2 有） | 复验周验证了 API 层全链路，UI tab 降级为后续项 |
+
+### 11.2 DDL 里没写的坑（实现时撞到的）
+
+1. **FK 子表的索引不能随便 DROP（MySQL 1553）**：`idx_logs_contract`、
+   `idx_contracts_customer` 是外键的支撑索引，downgrade 直接删报
+   `needed in a foreign key constraint`。迁移里先 `drop_constraint` 再删索引。
+2. **alembic DDL 非事务**：downgrade 中途失败留半残库（1146 表不存在），
+   重跑还会挂。downgrade 必须写成"从任何半残状态可达"的顺序。
+3. **`index=True` 的默认名是 `ix_<table>_<col>`**：与迁移手写的
+   `idx_*` 对不上，`alembic check` 报假差异。元数据必须显式声明迁移同名索引。
+4. **MySQL 选联合索引首列满足 FK**：`idx_logs_contract(contract_id, created_at)`
+   同时是 `fk_logs_contract` 的支撑索引——这是 1553 的根因，也是为什么
+   不给 contract_id 再建单列索引（冗余）。
+5. **响应快照与副作用必须同序**：`_apply` 结尾按当时 ORM 状态生成响应 dict，
+   skip/reset 节点的副作用若放在其后，客户端拿到的是过期节点状态
+   （实测：reject 后响应 waiting、DB skipped）。
+6. **状态机合法性先于节点查询**：approve 一个终态合同，先查节点会掉进
+   `NO_PENDING_NODE(500)`；`transition()` 探针先行才能给 409。
+7. **幂等唯一约束的 race 兜底**：并发同 key 撞主键必须转
+   `IDEMPOTENCY_IN_PROGRESS(409)`，不能裸泄 500——docstring 承诺了、
+   代码没写，复验周补上。
+8. **固定 key 的测试必须自清场**：`idem-001` 这类固定 key 撞上上次跑剩的
+   键，「首次执行」直接变重放。autouse TRUNCATE 夹具治本。
+
+### 11.3 复验周（11-23~11-29）做了什么
+
+| 日 | 主题 | 关键产出 |
+| --- | --- | --- |
+| 一 | 环境与连通 | `.env` 接线（BIZ_* 前缀注入）；基线 1445 绿；发现 C 盘 vhdx 是 Junction 假象 |
+| 二 | 五张表 + 迁移 | `alembic check` 零漂移；upgrade/downgrade 双向闭环实测；FK 三连测试 |
+| 三 | 状态机纯函数 | 28 条纯函数测试 0.16s（清单 23 条，实际超额） |
+| 四 | 写路径三接口 | `extra="forbid"` 补齐；404/422 契约形状钉住 |
+| 五 | 审批事务 | 修「快照早于副作用」；7 条路径端到端测试；两种 409 并置对比 |
+| 六 | 并发（招牌） | 真并发三层证明；故障注入三表回滚；修幂等 500 与终态 500 |
+| 七 | Gate + 文档 | Gate 6 条活体复跑全过（含真实 HTTP 20 并发 200x1/409x19）；本节 + 台账 |

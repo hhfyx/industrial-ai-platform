@@ -1158,6 +1158,13 @@ fastapi、抽取器接受注入 client"的直接收益。
 的 5 表建模、5 态审批状态机、乐观锁并发控制、报表聚合与 CSV 导出。
 设计文档：[docs/module-contract-approval.md](docs/module-contract-approval.md)。
 
+![合同审批 30 秒演示：建合同 → 两级审批 → 20 并发 409 冲突 → 审计日志](docs/contract-approval-demo.gif)
+
+> 演示由 [scripts/make_contract_gif.py](scripts/make_contract_gif.py) 从 Gate 验收的
+> 真实时序逐帧渲染（不录屏）：帧里的 200/409 分布、版本号推进、审计日志行
+> 全部来自 2026-11-30 的实测（docs/backend-month.md 台账）。重录：
+> `.venv\Scripts\python.exe scripts\make_contract_gif.py`。
+
 ### 五张表（每张对应一个可讲的设计决定）
 
 | 表 | 职责 | 设计点 |
