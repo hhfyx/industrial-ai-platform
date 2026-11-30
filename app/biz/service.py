@@ -247,7 +247,11 @@ class ContractService:
             )
             old = contract.status
             new = transition(old, "reject")
-            result = await self._apply(
+            # 副作用必须在 _apply 之前：_apply 结尾按当时快照生成响应 dict，
+            # 先落库再快照，返回给客户端的节点状态才不是过期值
+            # （实测踩坑：skip 放在 _apply 之后，DB 已 skipped、响应仍 waiting）。
+            await self._skip_waiting_nodes(session, contract.id)
+            return await self._apply(
                 session,
                 contract,
                 action="reject",
@@ -256,8 +260,6 @@ class ContractService:
                 actor=payload.actor,
                 comment=payload.comment,
             )
-            await self._skip_waiting_nodes(session, contract.id)
-            return result
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
@@ -283,7 +285,9 @@ class ContractService:
                     )
             old = contract.status
             new = transition(old, "cancel")
-            result = await self._apply(
+            # 同 reject：副作用先行，_apply 的快照才含 skipped 后的节点状态
+            await self._skip_waiting_nodes(session, contract.id)
+            return await self._apply(
                 session,
                 contract,
                 action="cancel",
@@ -292,8 +296,6 @@ class ContractService:
                 actor=payload.actor,
                 comment=payload.comment,
             )
-            await self._skip_waiting_nodes(session, contract.id)
-            return result
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
@@ -304,16 +306,8 @@ class ContractService:
             contract = await self._locked_contract(session, contract_id, expected_version=None)
             old = contract.status
             new = transition(old, "revise")
-            result = await self._apply(
-                session,
-                contract,
-                action="revise",
-                old=old,
-                new=new,
-                actor=payload.actor,
-                comment=None,
-            )
-            # 重置整条审批链（此前可能有 approved/rejected/skipped 节点）
+            # 重置整条审批链（此前可能有 approved/rejected/skipped 节点）。
+            # 同 reject/cancel：副作用必须在 _apply 之前，快照才是重置后的样子。
             nodes = (
                 await session.scalars(
                     select(ApprovalNode).where(ApprovalNode.contract_id == contract.id)
@@ -323,7 +317,15 @@ class ContractService:
                 node.status = "waiting"
                 node.approver = None
                 node.decided_at = None
-            return result
+            return await self._apply(
+                session,
+                contract,
+                action="revise",
+                old=old,
+                new=new,
+                actor=payload.actor,
+                comment=None,
+            )
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
@@ -388,8 +390,10 @@ class ContractService:
         并发测试的验收锚点在这：日志与状态变更同事务，
         19 个失败的事务回滚后 approval_logs 只多 1 条。
         """
-        # 当前节点（最小 seq 的 waiting）标记为 approved —— reject/cancel/revise
-        # 不动当前节点（它没有"通过"语义），skip_waiting_nodes 处理余下节点。
+        # 当前节点（最小 seq 的 waiting）标记为 approved —— 仅 approve 有
+        # "通过"语义。reject/cancel 不走这里：它们的 skip_waiting_nodes
+        # 会把当前节点一并置 skipped（waiting 只应存在于"链还活着等审批"
+        # 的合同上；驳回后当前节点既不是 approved 也不是等待中）。
         if action == "approve":
             waiting = (
                 await session.scalars(
