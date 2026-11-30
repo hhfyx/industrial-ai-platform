@@ -34,6 +34,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.biz.approval_rules import plan_nodes
@@ -86,43 +87,54 @@ class ContractService:
         响应是首次执行的存档 —— 调用方（路由）据此不打多余的日志/指标。
 
         实现要点：SELECT 键 → 执行业务 → INSERT 键 在**同一个事务**里。
-        两个并发同 key 请求同时过 SELECT？第二个会撞主键（ IntegrityError），
-        对幂等来说撞主键 = 首次还在执行中，回 409 即可（极少发生，不为其加锁）。
+        两个并发同 key 请求同时过 SELECT？第二个会撞主键（IntegrityError），
+        对幂等来说撞主键 = 首次还在执行中，转成 409 IDEMPOTENCY_IN_PROGRESS
+        让调用方重试读路径 —— 极少发生，不为其加锁（唯一约束兜底，清单 §六）。
         """
         if not idempotency_key:
             async with self._sm() as session, session.begin():
                 return await body(session), False
 
         digest = _key_hash(idempotency_key)
-        async with self._sm() as session, session.begin():
-            existing = await session.get(IdempotencyKey, digest)
-            if existing is not None and existing.scope == scope:
-                # 命中：返回首次结果。response_json 为 None 说明首次事务
-                # 还没提交完（理论不可达：提交与写键同事务），按冲突处理。
-                if existing.response_json is None:
+        try:
+            async with self._sm() as session, session.begin():
+                existing = await session.get(IdempotencyKey, digest)
+                if existing is not None and existing.scope == scope:
+                    # 命中：返回首次结果。response_json 为 None 说明首次事务
+                    # 还没提交完（理论不可达：提交与写键同事务），按冲突处理。
+                    if existing.response_json is None:
+                        raise AppError(
+                            code="IDEMPOTENCY_IN_PROGRESS",
+                            message="相同的幂等键仍在处理中，请稍后重试",
+                            status_code=409,
+                        )
+                    return json.loads(existing.response_json), True
+                if existing is not None:
+                    # 同 hash 不同 scope：客户端复用了 key。这是调用方 bug，422。
                     raise AppError(
-                        code="IDEMPOTENCY_IN_PROGRESS",
-                        message="相同的幂等键仍在处理中，请稍后重试",
-                        status_code=409,
+                        code="IDEMPOTENCY_KEY_REUSED",
+                        message="幂等键已被其它接口使用，请更换 Idempotency-Key",
+                        status_code=422,
                     )
-                return json.loads(existing.response_json), True
-            if existing is not None:
-                # 同 hash 不同 scope：客户端复用了 key。这是调用方 bug，422。
-                raise AppError(
-                    code="IDEMPOTENCY_KEY_REUSED",
-                    message="幂等键已被其它接口使用，请更换 Idempotency-Key",
-                    status_code=422,
-                )
 
-            result = await body(session)
-            session.add(
-                IdempotencyKey(
-                    key_hash=digest,
-                    scope=scope,
-                    response_json=json.dumps(result, ensure_ascii=False, default=str),
+                result = await body(session)
+                session.add(
+                    IdempotencyKey(
+                        key_hash=digest,
+                        scope=scope,
+                        response_json=json.dumps(result, ensure_ascii=False, default=str),
+                    )
                 )
-            )
-            return result, False
+                return result, False
+        except IntegrityError as exc:
+            # 并发同 key：第二个事务 INSERT 撞主键（唯一约束兜底）。
+            # 语义 = 首次请求还在执行中，回 409 让调用方稍后走读路径，
+            # 而不是 500 —— 幂等的 race 不该表现为服务器错误。
+            raise AppError(
+                code="IDEMPOTENCY_IN_PROGRESS",
+                message="相同的幂等键正在被另一个请求处理，请稍后重试",
+                status_code=409,
+            ) from exc
 
     # ---------------------------------------------------------------- 客户
     async def create_customer(
@@ -223,8 +235,13 @@ class ContractService:
             contract = await self._locked_contract(
                 session, contract_id, expected_version=payload.expected_version
             )
-            is_last = await self._decide_is_last(session, contract)
             old = contract.status
+            # 状态机合法性先于节点查询：approved/rejected/cancelled 没有 waiting
+            # 节点，若先查节点会掉进 NO_PENDING_NODE(500) —— 客户端把"业务规则
+            # 不允许"当成"服务器坏了"（实测踩坑：director 对一级合同补刀 → 500）。
+            # transition 对非 pending 直接抛 409，这里只当合法性探针用。
+            transition(old, "approve", is_last=True)
+            is_last = await self._decide_is_last(session, contract)
             new = transition(old, "approve", is_last=is_last)
             return await self._apply(
                 session,
