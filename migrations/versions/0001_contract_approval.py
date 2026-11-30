@@ -131,12 +131,23 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # 倒序删：子表在前，父表在后（外键约束）
+    # 倒序删：子表在前，父表在后（外键约束）。
+    #
+    # MySQL 1553 坑（实测踩到）：FK 子表的外键列必须有可用索引，MySQL 建表时
+    # 会自动选用（或创建）它。单独 DROP 这些索引会报
+    # "needed in a foreign key constraint"。所以凡是被 FK 依赖的索引，
+    # 必须先显式 DROP CONSTRAINT（外键）再删索引；直接 drop_table 的表
+    # （节点表、幂等键表）不用这一步 —— 建表对象随表一起消失。
     op.drop_index("idx_idem_created", table_name="idempotency_keys")
     op.drop_table("idempotency_keys")
+
+    op.drop_constraint("fk_logs_contract", "approval_logs", type_="foreignkey")
     op.drop_index("idx_logs_contract", table_name="approval_logs")
     op.drop_table("approval_logs")
+
     op.drop_table("approval_nodes")
+
+    op.drop_constraint("fk_contracts_customer", "contracts", type_="foreignkey")
     op.drop_index("idx_contracts_status_created", table_name="contracts")
     op.drop_index("idx_contracts_customer", table_name="contracts")
     op.drop_table("contracts")

@@ -31,6 +31,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -75,11 +76,26 @@ class Contract(Base):
     __tablename__ = "contracts"
     # 同 Customer：created_at/updated_at 服务端生成，flush 后立即取回（eager_defaults）
     __mapper_args__ = {"eager_defaults": True}
+    __table_args__ = (
+        # 报表/列表页的标准查询形态：按 status 过滤 + 按 created_at 排序，
+        # 单列 status 索引区分度极低（5 个枚举值），联合索引才是这条查询的形态。
+        # 元数据声明的索引名必须与迁移一致：mapped_column(index=True) 会生成
+        # 默认名 ix_<table>_<col>，autogenerate 把它当"改名"报假差异。
+        Index(
+            "idx_contracts_status_created",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "idx_contracts_customer",
+            "customer_id",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(MySQL_BIGINT, primary_key=True, autoincrement=True)
     contract_no: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
     customer_id: Mapped[int] = mapped_column(
-        MySQL_BIGINT, ForeignKey("customers.id"), nullable=False, index=True
+        MySQL_BIGINT, ForeignKey("customers.id"), nullable=False
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     # 金额用「分」存 BIGINT 整数，不用 FLOAT/DECIMAL —— 见模块 docstring。
@@ -95,7 +111,7 @@ class Contract(Base):
         ),
         nullable=False,
         default="draft",
-        index=True,
+        # 索引走上面的联合索引 idx_contracts_status_created，status 不单独建
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_by: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -155,10 +171,18 @@ class ApprovalLog(Base):
     """
 
     __tablename__ = "approval_logs"
+    __table_args__ = (
+        # 审计查询形态：一张合同的日志按时间倒序翻页 —— (contract_id, created_at)。
+        # 注意不能"顺手"再给 contract_id 建单列索引或改成单列：MySQL 1553，
+        # FK 子表的外键列必须有可用索引，MySQL 选用联合索引首列满足它，
+        # 单独 DROP 这个联合索引会报 "needed in a foreign key constraint"。
+        # 索引名与迁移 0001 一致，见 Contract.__table_args__ 的说明。
+        Index("idx_logs_contract", "contract_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(MySQL_BIGINT, primary_key=True, autoincrement=True)
     contract_id: Mapped[int] = mapped_column(
-        MySQL_BIGINT, ForeignKey("contracts.id"), nullable=False, index=True
+        MySQL_BIGINT, ForeignKey("contracts.id"), nullable=False
     )
     from_status: Mapped[str] = mapped_column(String(16), nullable=False)
     to_status: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -181,6 +205,10 @@ class IdempotencyKey(Base):
     """
 
     __tablename__ = "idempotency_keys"
+    __table_args__ = (
+        # 过期幂等键清理任务按时间扫表；名字与迁移 0001 一致。
+        Index("idx_idem_created", "created_at"),
+    )
 
     key_hash: Mapped[str] = mapped_column(CHAR(64), primary_key=True)
     scope: Mapped[str] = mapped_column(String(32), nullable=False)
