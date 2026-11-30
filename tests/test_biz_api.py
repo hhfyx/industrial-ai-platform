@@ -129,6 +129,51 @@ def test_customer_created_contract_created(fake_service) -> None:
     assert r2.json()["contract_no"] == "HT-20261201-001"
 
 
+def test_customer_not_found_is_404_uniform(fake_service) -> None:
+    """客户不存在 → 404 CUSTOMER_NOT_FOUND，仍是统一错误体 + request_id。
+
+    404 是三接口契约（201/404/422）里唯一没被上面用例钉住的形状：
+    它只能由 service 抛（路由层不查库），所以同样走 FakeService 编程。
+    """
+    fake_service.next_result = AppError(
+        code="CUSTOMER_NOT_FOUND",
+        message="客户不存在",
+        status_code=404,
+    )
+    resp = _client().post(
+        "/api/v2/contracts",
+        json={
+            "contract_no": "HT-NF-1",
+            "customer_id": 999999,
+            "title": "指向不存在客户",
+            "amount_cents": 100_000,
+        },
+    )
+    assert resp.status_code == 404
+    body = resp.json()
+    assert set(body.keys()) == {"code", "message", "request_id", "details"}
+    assert body["code"] == "CUSTOMER_NOT_FOUND"
+    assert resp.headers.get("X-Request-ID")
+
+
+def test_extra_field_is_forbidden(fake_service) -> None:
+    """extra="forbid"：多传字段（含拼写错误）直接 422，不是静默丢弃。"""
+    resp = _client().post(
+        "/api/v2/contracts",
+        json={
+            "contract_no": "HT-TYPO-1",
+            "customer_id": 1,
+            "title": "字段拼错",
+            "amount_cent": 100_000,  # 少一个 s —— forbid 必须当场拦下
+        },
+    )
+    assert resp.status_code == 422
+    body = resp.json()
+    assert set(body.keys()) == {"code", "message", "request_id", "details"}
+    # 字段名细节在 details（Pydantic 的错误列表），message 是给人读的摘要
+    assert "amount_cent" in str(body["details"])
+
+
 def test_amount_must_be_positive(fake_service) -> None:
     """amount_cents <= 0 → 422（Pydantic gt=0 挡在入口）。"""
     fake_service.next_result = {"id": 1, "status": "draft"}

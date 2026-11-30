@@ -10,9 +10,24 @@ from __future__ import annotations
 
 import pytest
 
-from tests.biz_fixture import db_available, run_biz
+from tests.biz_fixture import db_available, run_biz, truncate_all
 
 pytestmark = pytest.mark.skipif(not db_available(), reason="MySQL 容器未运行")
+
+
+@pytest.fixture(autouse=True)
+def _clean_db() -> None:
+    """每条测试前清场：幂等测试用固定 key（idem-001/key-x），库里留着上次
+    跑剩的键会让"首次执行"直接变重放 —— replayed_1 is False 必挂。
+    失败证据（2026-11-30）：Day-2 重建库后残留两条 customer 键，本文件全红；
+    truncate 后原代码全绿 —— 说明是数据问题不是逻辑问题，但依赖"库里恰好干净"
+    的测试就是定时炸弹，自清场是治本。
+    """
+
+    async def _noop(engine) -> None:  # run_biz 要求 awaitable
+        return None
+
+    truncate_all(run_biz(_noop, pool_size=2))
 
 
 def test_idempotency_same_key_replays_first_result() -> None:

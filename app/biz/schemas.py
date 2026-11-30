@@ -13,12 +13,17 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ---------------------------------------------------------------- 请求体
+# 请求模型的共同纪律：extra="forbid" —— 多传一个字段（哪怕是拼写错误，
+# 如 amount_cent）直接 422，而不是被静默丢弃。静默丢弃的代价是客户端
+# 以为自己传了，服务端按默认值走，排障时两边都觉得自己是对的。
 class CustomerCreate(BaseModel):
     """POST /api/v2/customers。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=128)
     tax_no: str | None = Field(default=None, max_length=32)
@@ -27,6 +32,8 @@ class CustomerCreate(BaseModel):
 
 class ContractCreate(BaseModel):
     """POST /api/v2/contracts。amount_cents 是「分」，必须 > 0（规则在 plan_nodes）。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     contract_no: str = Field(min_length=1, max_length=32)
     customer_id: int = Field(gt=0)
@@ -41,6 +48,8 @@ class ApprovalAction(BaseModel):
     请求带的版本 != 表里 version → 409 VERSION_CONFLICT。
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     comment: str | None = Field(default=None, max_length=500)
     expected_version: int = Field(ge=0, description="客户端读到的 version，乐观锁校验用")
     actor: str = Field(min_length=1, max_length=64, description="审批人（演示用，不接用户体系）")
@@ -48,6 +57,8 @@ class ApprovalAction(BaseModel):
 
 class ReviseAction(BaseModel):
     """rejected → draft 的重提请求。revise 由创建人发起，重置审批链。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     actor: str = Field(min_length=1, max_length=64)
 
