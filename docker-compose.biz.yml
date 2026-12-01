@@ -45,5 +45,32 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    image: redis:7-alpine
+    container_name: biz-redis
+    restart: unless-stopped
+    ports:
+      - "6380:6379"    # 6380 而不是 6379：本机可能已装 Redis 占默认端口（同 mysql 用 3307 的理由）
+    command:
+      # --requirepass：Redis 7 起空密码 + 无 bind 限制会拒绝远程连接，
+      # 显式设密码既是安全底线也是让宿主机能连上的前提。
+      # 密码与 compose 其他凭据同策略：${VAR:-默认}，.env 可覆盖，生产凭据不进仓库。
+      - --requirepass
+      - ${BIZ_REDIS_PASSWORD:-biz_redis_dev}
+      # AOF 不开，RDB 默认快照即可 —— 开发环境理由（详见 docs/backend-month.md §五结构盘点）：
+      # 1) 本模块 Redis 的数据全部可从 MySQL 重建（限流计数丢了重新计数即可，
+      #    不存在"必须恢复"的状态），持久化只是为了容器重启后少一点冷启动抖动；
+      # 2) AOF everysec 每次写都多一次 fsync，开发机上徒增 IO 噪音；
+      # 3) 面试口径：生产要看"能接受丢多少秒数据"——RDB 可能丢分钟级、AOF 最多丢 1 秒，
+      #    本模块丢了也无害，所以选最便宜的。
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${BIZ_REDIS_PASSWORD:-biz_redis_dev}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - biz_redis_data:/data
+
 volumes:
   biz_mysql_data:
+  biz_redis_data:
