@@ -23,6 +23,8 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 
+from redis import ConnectionPool as SyncPool
+from redis import Redis as SyncRedis
 from redis.asyncio import ConnectionPool, Redis
 
 from app.biz.db import load_biz_env
@@ -54,9 +56,21 @@ def _redis_conn_kwargs() -> dict:
     }
 
 
+def _sync_url() -> str:
+    """同步客户端用的 URL（redis.Redis 不收 port/password 散参同 url 混搭）。"""
+    url = os.environ.get(REDIS_URL_ENV, "").strip()
+    if url:
+        return url
+    password = os.environ.get("BIZ_REDIS_PASSWORD", "biz_redis_dev")
+    host = os.environ.get("BIZ_REDIS_HOST", "127.0.0.1")
+    port = os.environ.get("BIZ_REDIS_PORT", "6380")
+    db = os.environ.get("BIZ_REDIS_DB", "0")
+    return f"redis://:{password}@{host}:{port}/{db}"
+
+
 @lru_cache(maxsize=1)
 def get_redis_pool() -> ConnectionPool:
-    """进程级唯一的连接池。max_connections 显式设置 —— 见模块 docstring。"""
+    """进程级唯一的异步连接池。max_connections 显式设置 —— 见模块 docstring。"""
     size = os.environ.get(REDIS_POOL_ENV, "").strip()
     max_connections = int(size) if size.isdigit() and int(size) > 0 else DEFAULT_POOL_SIZE
     return ConnectionPool(
@@ -68,13 +82,44 @@ def get_redis_pool() -> ConnectionPool:
 
 @lru_cache(maxsize=1)
 def get_redis() -> Redis:
-    """进程级唯一的异步 Redis 客户端（基于共享连接池）。"""
+    """进程级唯一的**异步** Redis 客户端（基于共享异步连接池）。
+
+    周三限流用：限流路径本身在事件循环里，命令用 await 发。
+    """
     return Redis(connection_pool=get_redis_pool())
 
 
+@lru_cache(maxsize=1)
+def get_redis_sync() -> SyncRedis:
+    """进程级唯一的**同步** Redis 客户端（独立连接池，B2 Day2 L2 缓存专用）。
+
+    为什么需要两个客户端：缓存接入点（cached_qa.retrieve_chunks）是同步方法，
+    其 ResultCache 的 L2 包装也是同步的（get/setex 直接返回值，不返回 coroutine）；
+    而 redis.asyncio 的同名命令返回 coroutine —— 同步上下文里调用拿到的是
+    未 await 的协程对象（实测踩坑：integration 测试 assert not <coroutine>）。
+    redis-py 同步/异步是同一包的两个平行实现，连接池各自独立、互不干扰。
+
+    同步调用在 async answer() 里执行会短暂阻塞事件循环——本机 Redis
+    微秒级命令可接受；真要消除阻塞是接入点异步化改造（不属 B2 Day2）。
+    """
+    size = os.environ.get(REDIS_POOL_ENV, "").strip()
+    max_connections = int(size) if size.isdigit() and int(size) > 0 else DEFAULT_POOL_SIZE
+    pool = SyncPool.from_url(
+        _sync_url(),
+        decode_responses=True,
+        max_connections=max_connections,
+    )
+    return SyncRedis(connection_pool=pool)
+
+
 async def ping() -> bool:
-    """连通性探针（验收锚点：脚本返回 True）。"""
+    """连通性探针（异步，验收锚点：脚本返回 True）。"""
     return bool(await get_redis().ping())
+
+
+def ping_sync() -> bool:
+    """同步连通性探针（装配路径 get_result_cache 用——那里是同步上下文）。"""
+    return bool(get_redis_sync().ping())
 
 
 async def dispose_redis() -> None:
@@ -92,18 +137,29 @@ async def dispose_redis() -> None:
     get_redis_pool.cache_clear()
 
 
+def dispose_redis_sync() -> None:
+    """同步客户端关闭（无事件循环约束，随取随关）。"""
+    get_redis_sync().close()
+    get_redis_sync().connection_pool.disconnect()
+    get_redis_sync.cache_clear()
+
+
 def reset_redis_cache() -> None:
     """清掉客户端/池单例（测试切换 BIZ_REDIS_URL 后必须调用）。"""
     get_redis.cache_clear()
     get_redis_pool.cache_clear()
+    get_redis_sync.cache_clear()
 
 
 __all__ = [
     "REDIS_POOL_ENV",
     "REDIS_URL_ENV",
     "dispose_redis",
+    "dispose_redis_sync",
     "get_redis",
     "get_redis_pool",
+    "get_redis_sync",
     "ping",
+    "ping_sync",
     "reset_redis_cache",
 ]

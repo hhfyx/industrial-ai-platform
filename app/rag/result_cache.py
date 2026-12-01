@@ -51,6 +51,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import random
 import re
 import threading
 import time
@@ -272,16 +273,79 @@ class ResultCache:
 
     只暴露"按指纹取/放"，不让调用方自己拼 key —— key 组成是**缓存正确性的
     全部**，散给调用方等于把串味风险分发到每个调用点。
+
+    ## 两级存储（B2 Day2，2026-12-02）
+
+    读路径：L1 内存 LRU → miss 则 L2 Redis → 再 miss 才回源（回源在接入点
+    cached_qa.py，本层只管两级存储）；L2 命中时回填 L1。
+    写路径：双写（L1 + Redis SETEX），Redis 失败降级为仅 L1 —— 缓存是
+    加速件不是真相源，L2 故障不能拖垮写路径。
+
+    key 与 TTL 两级完全同构（配置指纹/负缓存/分层 TTL 原样移植），
+    一致性模型见模块 docstring「今日必答」：本进程量级下双写即可；
+    跨实例时 L1 各自为政，靠 TTL 收敛。
     """
 
+    # L2 命中回填 L1 时用与该层一致的 TTL（不是 Redis 剩余时间——
+    # 内部时钟不同源，剩余时间折算只会引入新误差）。
     def __init__(
         self,
         *,
         retrieval_max: int = RETRIEVAL_CACHE_MAX,
         answer_max: int = ANSWER_CACHE_MAX,
+        redis_client: Any | None = None,
+        redis_prefix: str = "b2:cache:v1",
     ) -> None:
         self._retrieval = LRUCache(retrieval_max)
         self._answers = LRUCache(answer_max)
+        # L2 注入而非内部 import：测试给 FakeRedis，生产给 redis_client.get_redis()。
+        # None = 纯 L1 模式（离线测试、Redis 未部署时的既有行为，零回归）。
+        self._redis = redis_client
+        self._prefix = redis_prefix
+        # L2 健康灯：连续失败后暂停 L2 读写（熔断），避免每个请求都等一次超时。
+        self._redis_errors = 0
+
+    # ---------------- L2 基元（同步包装，失败一律降级为 miss/仅 L1） ----------------
+
+    def _l2_key(self, layer: str, key: str) -> str:
+        return f"{self._prefix}:{layer}:{key}"
+
+    def _l2_get(self, layer: str, key: str) -> Any | None:
+        if self._redis is None or self._redis_errors >= 3:
+            return None
+        import json as _json
+
+        try:
+            raw = self._redis.get(self._l2_key(layer, key))
+            self._redis_errors = 0
+            return None if raw is None else _json.loads(raw)
+        except Exception:
+            # Redis 故障 → L2 视为 miss，缓存路径永不因加速件失败而失败
+            self._redis_errors += 1
+            return None
+
+    def _l2_put(self, layer: str, key: str, value: Any, ttl_s: float) -> None:
+        if self._redis is None or self._redis_errors >= 3:
+            return
+        import json as _json
+
+        try:
+            self._redis.setex(
+                self._l2_key(layer, key), int(max(1, ttl_s)), _json.dumps(value, ensure_ascii=False)
+            )
+            self._redis_errors = 0
+        except Exception:
+            self._redis_errors += 1  # 双写降级为仅 L1
+
+    @staticmethod
+    def _with_jitter(ttl_s: float) -> float:
+        """TTL 加抖动：base + random(0, base/10)，防大量 key 同时过期（雪崩）。
+
+        W13-B6 的落地：同一批写入的 key（如重启后回源同一热门查询）如果
+        TTL 完全相同，会在同一瞬间集体过期 → 瞬时回源洪峰。抖动让过期点
+        散开在 [base, base*1.1]，雪崩窗口被拉平成噪声。
+        """
+        return ttl_s + random.uniform(0, ttl_s / 10)
 
     # ---------------- 检索层 ----------------
 
@@ -303,10 +367,30 @@ class ResultCache:
 
     def get_retrieval(self, key: str) -> CachedRetrieval | None:
         hit = self._retrieval.get(key)
-        return hit[0] if hit else None
+        if hit:
+            return hit[0]
+        # L1 miss → L2（值以 dataclass.asdict 的 JSON 存，取回重建 dataclass）
+        raw = self._l2_get("retrieval", key)
+        if raw is None:
+            return None
+        try:
+            value = CachedRetrieval(
+                chunk_ids=tuple(raw["chunk_ids"]),
+                scores=tuple(raw["scores"]),
+                top_k=raw["top_k"],
+                where=tuple(tuple(w) for w in raw["where"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None  # 反序列化失败视为 miss，不抛给调用方
+        # L2 命中 → 回填 L1（两级不各存各的，读路径负责把热数据拉回 L1）
+        self._retrieval.put(key, value, RETRIEVAL_TTL_S)
+        return value
 
     def put_retrieval(self, key: str, value: CachedRetrieval) -> None:
+        from dataclasses import asdict
+
         self._retrieval.put(key, value, RETRIEVAL_TTL_S)
+        self._l2_put("retrieval", key, asdict(value), self._with_jitter(RETRIEVAL_TTL_S))
 
     # ---------------- 答案层（含负缓存）----------------
 
@@ -322,7 +406,26 @@ class ResultCache:
 
     def get_answer(self, key: str) -> CachedAnswer | None:
         hit = self._answers.get(key)
-        return hit[0] if hit else None
+        if hit:
+            return hit[0]
+        raw = self._l2_get("answer", key)
+        if raw is None:
+            return None
+        try:
+            value = CachedAnswer(
+                text=raw["text"],
+                refused=raw["refused"],
+                citations=tuple(raw["citations"]),
+                invalid_refs=tuple(raw["invalid_refs"]),
+                top_score=raw.get("top_score"),
+                negative=raw.get("negative", False),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        # 回填 TTL 按条目性质：负缓存条目回填短 TTL（与写入侧分层一致）
+        ttl = NEGATIVE_TTL_S if value.negative else ANSWER_TTL_S
+        self._answers.put(key, value, ttl)
+        return value
 
     def put_answer(self, key: str, value: CachedAnswer, *, negative: bool = False) -> None:
         """写答案缓存。`negative=True` 走短 TTL（负缓存）。
@@ -330,8 +433,16 @@ class ResultCache:
         **负缓存只在正常返回路径调用**：拒答（refused）与空结果是正常业务
         结果，走这里；超时/异常根本到不了这一行（调用方的 try/except 在
         缓存层之外）——"别把超时缓存成空"靠结构保证，不靠自觉。
+
+        负缓存的另一条纪律（B2 Day2）：只缓存"成功执行且确认为空/拒答"——
+        异常路径到不了这里（结构保证），且 negative 标记进 L2 JSON，
+        回填时按它选 TTL。
         """
-        self._answers.put(key, value, NEGATIVE_TTL_S if negative else ANSWER_TTL_S)
+        ttl = self._with_jitter(NEGATIVE_TTL_S if negative else ANSWER_TTL_S)
+        self._answers.put(key, value, ttl)
+        from dataclasses import asdict
+
+        self._l2_put("answer", key, asdict(value), ttl)
 
     # ---------------- 失效与指标 ----------------
 
@@ -377,7 +488,19 @@ _cache: ResultCache | None = None
 def get_result_cache() -> ResultCache:
     global _cache
     if _cache is None:
-        _cache = ResultCache()
+        redis_client = None
+        try:
+            # Redis 可用才挂 L2（容器没起/连不上 → 纯 L1 模式，既有行为零回归）。
+            # 用**同步**客户端：L2 包装是同步方法（接入点 retrieve_chunks 同步），
+            # redis.asyncio 的命令返回 coroutine，同步上下文拿到的是未 await 对象。
+            from app.biz.redis_client import get_redis_sync
+
+            client = get_redis_sync()
+            client.ping()
+            redis_client = client
+        except Exception:
+            redis_client = None
+        _cache = ResultCache(redis_client=redis_client)
     return _cache
 
 
