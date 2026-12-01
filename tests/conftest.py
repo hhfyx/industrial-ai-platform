@@ -60,8 +60,34 @@ def offline_extractor() -> Iterator[None]:
     忘记声明的代价是"CI 突然因为供应商挂了而红" —— 那种失败最浪费时间。
     """
     app.dependency_overrides[get_extractor] = lambda: RuleExtractor()
+    _reset_shared_singletons()
     yield
     app.dependency_overrides.pop(get_extractor, None)
+    _reset_shared_singletons()
+
+
+def _reset_shared_singletons() -> None:
+    """Redis 可达时清掉共享限流单例 + b2:test 计数键（B2 Day3 教训）。
+
+    分布式限流的计数在 Redis 里跨测试存活——reset_rate_limiter 只清内存桶，
+    v2 契约测试（429/422 形状断言）会被残留计数打爆（实测 6 条红）。
+    键前缀 b2:test 是 security.get_distributed_limiter 的测试专用前缀，
+    与生产 b2:rl:v1 隔离——测试永远不碰生产计数。
+    """
+    from app.core.security import reset_distributed_limiter, reset_rate_limiter
+
+    reset_rate_limiter()
+    reset_distributed_limiter()
+    try:
+        from app.biz.redis_client import get_redis_sync
+
+        client = get_redis_sync()
+        client.ping()
+        keys = list(client.scan_iter("b2:test:rl:*"))
+        if keys:
+            client.delete(*keys)
+    except Exception:
+        pass
 
 
 def _bge_is_cached() -> bool:

@@ -51,9 +51,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import time
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Any, Final
 
 from fastapi import Request
 
@@ -198,6 +199,14 @@ class RateLimiter:
         bucket = self.key_buckets.get(fingerprint)
         return int(bucket.tokens) if bucket else int(self.key_rate * BURST_SECONDS)
 
+    def key_buckets_default_capacity(self) -> int:
+        """单 key 桶的标称容量（rate × burst）。
+
+        Redis 限流器的配额从这里取——两套限流器的配额语义同源，
+        切换实现时调用方的感知（多久打满、Retry-After 量级）不变。
+        """
+        return int(self.key_rate * BURST_SECONDS)
+
 
 # 进程级单例（与 generation_queue 同一条装配纪律）。
 _limiter: RateLimiter | None = None
@@ -214,6 +223,47 @@ def reset_rate_limiter() -> None:
     """测试用：清掉单例（连同所有桶与计数）。"""
     global _limiter
     _limiter = None
+
+
+# ---------------------------------------------------------------- Redis 分布式限流（B2 Day3）
+
+_redis_limiter: Any | None = None
+
+
+def get_distributed_limiter() -> Any | None:
+    """Redis 限流器单例。Redis 不可用时返回 None（调用方回退内存桶）。
+
+    装配即探测：ping 不通就纯内存模式（W12 既有行为），容器起来后
+    重启进程才升级为分布式——限流器是保护闸，装配失败不阻断服务启动。
+    配额口径：key_quota = key_rate × BURST_SECONDS（与内存桶容量同源），
+    全局同理——两套限流器的配额语义对齐，切换不改调用方感知。
+    """
+    global _redis_limiter
+    if _redis_limiter is None:
+        try:
+            from app.biz.redis_client import get_redis_sync
+            from app.biz.redis_limiter import RedisRateLimiter
+
+            client = get_redis_sync()
+            client.ping()
+            limiter = get_rate_limiter()
+            _prefix = "b2:test:rl" if "pytest" in sys.modules else "b2:rl:v1"
+            _redis_limiter = RedisRateLimiter(
+                client,
+                global_quota=int(limiter.global_bucket.capacity),
+                key_quota=int(limiter.key_buckets_default_capacity()),
+                window_s=BURST_SECONDS,
+                prefix=_prefix,
+            )
+        except Exception:
+            _redis_limiter = None
+    return _redis_limiter
+
+
+def reset_distributed_limiter() -> None:
+    """测试用：清掉 Redis 限流单例。"""
+    global _redis_limiter
+    _redis_limiter = None
 
 
 # ---------------------------------------------------------------- 鉴权依赖
@@ -270,6 +320,24 @@ async def require_api_key(request: Request) -> str:
 
             limiter = get_rate_limiter()
             fingerprint = _key_fingerprint(header)
+
+            # B2 Day3：Redis 分布式限流优先（多实例共享配额）；
+            # Redis 不可用 → None → 回退内存桶（W12 既有行为，fail-open）。
+            # 接口签名一致（check 返回三元组），调用方分支只有这一处探测。
+            dist = get_distributed_limiter()
+            if dist is not None:
+                ok, remaining, retry_after = dist.check(fingerprint)
+                if not ok:
+                    raise AppError(
+                        code="RATE_LIMITED",
+                        message=f"请求频率超限（单 key {dist._key_quota:g}/窗口），请按 Retry-After 退避",
+                        status_code=429,
+                        headers={"Retry-After": str(max(1, int(retry_after) + 1))},
+                    )
+                request.state.rate_limit_fingerprint = fingerprint
+                request.state.rate_limit_remaining = remaining
+                return ""
+
             ok, _, retry_after = limiter.check(fingerprint)
             if not ok:
                 limiter.rejected_by_key[fingerprint] = limiter.rejected_by_key.get(fingerprint, 0)
@@ -304,6 +372,10 @@ def remaining_header_for(request: Request) -> int | None:
     fingerprint = getattr(request.state, "rate_limit_fingerprint", None)
     if fingerprint is None:
         return None
+    # 分布式路径：依赖已把 remaining 存进 state（Redis 读数，跨实例真实）
+    dist_remaining = getattr(request.state, "rate_limit_remaining", None)
+    if dist_remaining is not None:
+        return int(dist_remaining)
     return get_rate_limiter().remaining_for(fingerprint)
 
 
