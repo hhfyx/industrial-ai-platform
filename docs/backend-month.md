@@ -293,6 +293,31 @@ L2 命中为主，单实例直连时进程内 L1 已热、L2 命中率分摊后�
 
 ### 6.1 B2 周复盘（2026-12-03 收官）
 
+**B3 前哨补充（2026-12-09，10 万行造数 + EXPLAIN 实战）**：
+
+- **造数**（`scripts/seed_contracts.py`，commit `f177b95`）：10 万行 2.63s
+  入库（executemany 38k 行/s），状态 20/30/40/8/2%、金额对数分布中位数
+  98,787 元、跨 13 个月。坑：FK 1452 整批静默回滚（脚本误报成功，表里
+  8 行）、自增空洞不能假设连续、金额 mu 差 100 倍单位（11.513→16.118）。
+- **EXPLAIN 实战**（`scripts/explain_experiments.py`，迁移 0002）：
+
+| 查询 | 加索引前 | 加索引后 | 关键索引 |
+| --- | --- | --- | --- |
+| Q2 ORDER BY created_at LIMIT 10 | type=ALL + filesort, rows=99532, 16.3ms | type=index + Backward scan, **rows=10, 0.6ms** | idx_contracts_created_at |
+| Q3b 单客户时间线聚合 | type=ALL, rows=99532, 110ms | type=ref + **Using index**, rows=203, 0.7ms | idx_contracts_customer_created |
+| Q1 LIKE '%合同%' | type=ALL, 0.6ms | type=ALL（不变） | —— B+树救不了前置通配 |
+
+  - **最左前缀三实证**（idx_contracts_status_created）：status 单独走
+    （ref, rows=1972, 0.7ms）/ created_at 单独——**MySQL 8.0 skip scan
+    部分救了它**（rows=33174, 6.7ms，仍劣于严格最左）/ 组合走（range,
+    3.4ms）。skip scan 是 8.0 优化器新特性，"b 单独不走"在 8.0 里要
+    精确表述为"不走完整索引、但可能走跳跃扫描"。
+  - **Q1 结论**：B+树按前缀有序组织，'%x%' 起点无处定位只能全扫；
+    前缀索引只救右缀形态。全文索引/ES 是百万行才值得的运维增量——只写不实现。
+  - **迁移 0002**：up/down/up 闭环；EXPLAIN 证据写进迁移 docstring。
+
+### 6.1 B2 周复盘（2026-12-03 收官）
+
 **数字**：基线 1445 → B1 收官 1489（含 B1 的 +44）→ B2 收官 **1489**（B2 净增
 44 条测试：缓存 10 + 限流 7 + 锁 5 + 领取锁 4 + B1 补齐 18）；commit 链：
 `c862194`→`878fc64`→`64a16c9`→`9d2d5d6`→`2acac74`→`c1139dd`→`96af0b1`
