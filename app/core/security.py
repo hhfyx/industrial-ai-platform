@@ -278,6 +278,11 @@ PUBLIC_PATH_PREFIXES: Final[tuple[str, ...]] = (
     "/docs",
     "/openapi.json",
     "/redoc",
+    # JWT 通道（B3 Day3）：register/login/refresh 本身必须可匿名到达
+    # （登录前没有 token 可验）；/me 不在清单里——它要求 Bearer。
+    "/api/v2/auth/register",
+    "/api/v2/auth/login",
+    "/api/v2/auth/token/refresh",
 )
 
 
