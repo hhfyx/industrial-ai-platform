@@ -40,6 +40,12 @@ from app.core.deps import get_extractor
 from app.main import app
 from app.services.extractor import RuleExtractor
 
+# 测试进程全局开 NullPool（B3 Day4 实测教训）：aiomysql 池化连接绑定
+# 创建它的循环，而 TestClient 的 portal 循环每测试新建——进程级引擎单例
+# 的池连接在第二个测试的循环里 pre_ping 当场崩（'NoneType'.send）。
+# 必须在 import app.biz.db 之前设置——conftest 顶层是最早的注入点。
+os.environ.setdefault("BIZ_DB_POOL_NULLPOOL", "1")
+
 
 @pytest.fixture
 def anyio_backend() -> str:

@@ -34,17 +34,17 @@ class FakeService:
             raise self.next_result
         return {**self.next_result, "name": payload.name}, False
 
-    async def create_contract(self, payload, *, idempotency_key=None):
+    async def create_contract(self, payload, *, idempotency_key=None, created_by="api"):
         if isinstance(self.next_result, Exception):
             raise self.next_result
         return {**self.next_result, "contract_no": payload.contract_no}, False
 
-    async def submit(self, contract_id: int, actor: str):
+    async def submit(self, contract_id: int, actor: str, *, owner: str | None = None):
         if isinstance(self.next_result, Exception):
             raise self.next_result
         return {**self.next_result, "id": contract_id, "status": "pending"}
 
-    async def approve(self, contract_id: int, payload):
+    async def approve(self, contract_id: int, payload, *, owner: str | None = None):
         if isinstance(self.next_result, Exception):
             raise self.next_result
         return {**self.next_result, "id": contract_id, "status": "approved"}

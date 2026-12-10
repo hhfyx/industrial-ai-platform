@@ -340,6 +340,58 @@ L2 命中为主，单实例直连时进程内 L1 已热、L2 命中率分摊后�
   **面试话术：先问业务冲突率与一致性口径，再给取舍**——
   背"MySQL 默认 RR 所以 RR"是反面答案。
 
+### 6.4 越权闭环（B3 Day4，2026-12-12，招牌四）
+
+**所有权校验**：`contracts.created_by` 即 owner（JWT 通道建单时 `created_by=token.sub`），
+service 五个写动作（submit/approve/reject/cancel/revise）统一经
+`_locked_contract(owner=...)` 校验，非 owner → **403 FORBIDDEN**。
+旧 API-Key 通道 `owner=None` 信任域内不校验（既有测试零回归）。
+**带坏 Bearer → 401，绝不静默降级**——降级等于攻击者扔掉坏 token 就绕过校验。
+
+**403 vs 404 的取舍**（清单必答）：
+
+| 方案 | 优点 | 代价 |
+| --- | --- | --- |
+| 全 404（连自有资源也 404） | 探测面最小——攻击者分不清"不存在"与"无权" | 语义模糊，排障成本转嫁每个合法调用方 |
+| **非自有 403 / 不存在 404（本项目）** | 语义分明，排障友好 | 响应差异可当存在性 oracle——但自增 id 本就可枚举，oracle 增量价值低 |
+
+**越权矩阵（谁 × 对什么 × 预期）**：
+
+| 谁 | 对什么 | 预期 | 证据 |
+| --- | --- | --- | --- |
+| Alice（JWT） | 自己的合同 × 5 个写动作 | 2xx | `test_owner_write_still_works` |
+| Bob（JWT） | Alice 的合同 × 5 个写动作 | **403** ×5，且状态未被改动 | `test_non_owner_write_is_403` |
+| Bob（JWT） | 不存在的合同 id | **404** CONTRACT_NOT_FOUND（先存在后权限） | `test_missing_contract_is_404_before_forbidden` |
+| 旧 API-Key（无 Bearer） | 任何合同 | 2xx（owner=None） | `test_old_api_key_channel_unaffected` |
+| 任何人 | 带坏 Bearer | **401**（不降级） | `test_bad_bearer_does_not_fall_through` |
+| 任何人 | GET 合同详情 | 200（**读不设防**——演示系统取舍；生产按敏感度收紧） | — |
+
+**SQL 注入复训**：owner（JWT sub）进 service 后全部走 SQLAlchemy 参数化
+（%s 占位 / ORM where），无 f-string 拼接——越权防线与注入防线正交，
+两层合起来才是安全闭环。
+
+**本次踩的三个坑（全部留痕）**：
+
+1. **PEP 563 延迟求值杀死嵌套依赖的 Header**（耗时最久）：依赖函数参数写
+   `authorization: Annotated[str | None, Header()]`，在
+   `from __future__ import annotations` 模块里被字符串化成 ForwardRef——
+   FastAPI/Pydantic 组合下依赖**执行了但参数恒 None**（探针实锤 4 次 None），
+   openapi 生成时才炸 PydanticUserError。修法：改直接形态
+   `str | None = Header(default=None)`。
+2. **TestClient 多实例 = 多循环**：每个请求新建 TestClient → 新 portal 循环 →
+   上一循环的 aiomysql 连接悬空（`self._loop._proactor.send` → NoneType.send）。
+   修法一：模块级共享单 client。修法二（治本）：conftest 设
+   `BIZ_DB_POOL_NULLPOOL=1`——测试进程引擎用 NullPool，无跨循环状态
+   （Day-1「引擎随事件循环生灭」教训的池化层落地）。
+3. **清场 SQL 三连坑**：1093（DELETE 目标表不能在自己子查询里）、
+   1451（父行被子行引用不能直接删）、孤儿行（前次失败残留）——
+   最终用 MySQL 多表 DELETE + JOIN 形态。
+
+**实现顺序上的诚实记录**：清单要求"红测试先行"，实际执行是**红测试与实现
+交错推进**（矩阵测试写完即红，实现 owner 校验后变绿，但 Fix FakeService
+签名与清场 SQL 用了 3 轮）——TDD 的"红"在安全功能上确实先暴露了
+"完全没有所有权校验"这个事实本身。
+
 ### 6.1 B2 周复盘（2026-12-03 收官）
 
 **数字**：基线 1445 → B1 收官 1489（含 B1 的 +44）→ B2 收官 **1489**（B2 净增

@@ -164,12 +164,19 @@ class ContractService:
 
     # ---------------------------------------------------------------- 合同创建
     async def create_contract(
-        self, payload: ContractCreate, *, idempotency_key: str | None = None
+        self,
+        payload: ContractCreate,
+        *,
+        idempotency_key: str | None = None,
+        created_by: str = "api",
     ) -> tuple[dict, bool]:
         """建合同（draft）并**预生成审批节点**（方案 §三迁移 1 的前置条件）。
 
         节点在建单时生成而不是提交时：金额 → 节点数是创建时确定的规则，
         提交时才生成会让「先改金额后提交」的合同带着旧节点链。
+
+        created_by 即 owner（B3 Day4 所有权校验的依据）：JWT 通道传
+        token 的 sub，旧 API-Key 通道保持 'api'。
         """
 
         async def _do(session: AsyncSession) -> dict:
@@ -197,7 +204,7 @@ class ContractService:
                 amount_cents=payload.amount_cents,
                 status="draft",
                 version=0,
-                created_by="api",  # 演示无用户体系；真实系统取认证主体
+                created_by=created_by,
             )
             session.add(contract)
             await session.flush()  # 拿 contract.id
@@ -215,11 +222,13 @@ class ContractService:
         )
 
     # ---------------------------------------------------------------- 状态动作
-    async def submit(self, contract_id: int, actor: str) -> dict:
+    async def submit(self, contract_id: int, actor: str, *, owner: str | None = None) -> dict:
         """draft → pending。节点已预生成，直接过状态机。"""
 
         async def _do(session: AsyncSession) -> dict:
-            contract = await self._locked_contract(session, contract_id, expected_version=None)
+            contract = await self._locked_contract(
+                session, contract_id, expected_version=None, owner=owner
+            )
             old = contract.status
             new = transition(old, "submit")
             return await self._apply(
@@ -228,12 +237,14 @@ class ContractService:
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
-    async def approve(self, contract_id: int, payload: ApprovalAction) -> dict:
+    async def approve(
+        self, contract_id: int, payload: ApprovalAction, *, owner: str | None = None
+    ) -> dict:
         """pending → pending(下一节点) 或 pending → approved(末节点)。乐观锁在这里生效。"""
 
         async def _do(session: AsyncSession) -> dict:
             contract = await self._locked_contract(
-                session, contract_id, expected_version=payload.expected_version
+                session, contract_id, expected_version=payload.expected_version, owner=owner
             )
             old = contract.status
             # 状态机合法性先于节点查询：approved/rejected/cancelled 没有 waiting
@@ -255,12 +266,14 @@ class ContractService:
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
-    async def reject(self, contract_id: int, payload: ApprovalAction) -> dict:
+    async def reject(
+        self, contract_id: int, payload: ApprovalAction, *, owner: str | None = None
+    ) -> dict:
         """pending → rejected。余下 waiting 节点全部 skipped。"""
 
         async def _do(session: AsyncSession) -> dict:
             contract = await self._locked_contract(
-                session, contract_id, expected_version=payload.expected_version
+                session, contract_id, expected_version=payload.expected_version, owner=owner
             )
             old = contract.status
             new = transition(old, "reject")
@@ -280,12 +293,14 @@ class ContractService:
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
-    async def cancel(self, contract_id: int, payload: ApprovalAction) -> dict:
+    async def cancel(
+        self, contract_id: int, payload: ApprovalAction, *, owner: str | None = None
+    ) -> dict:
         """draft|pending → cancelled。pending 撤回要求「未有人审批」（方案迁移 6）。"""
 
         async def _do(session: AsyncSession) -> dict:
             contract = await self._locked_contract(
-                session, contract_id, expected_version=payload.expected_version
+                session, contract_id, expected_version=payload.expected_version, owner=owner
             )
             if contract.status == "pending":
                 decided = await session.scalar(
@@ -316,11 +331,15 @@ class ContractService:
 
         return (await self._run_idempotent(idempotency_key=None, scope="noop", body=_do))[0]
 
-    async def revise(self, contract_id: int, payload: ReviseAction) -> dict:
+    async def revise(
+        self, contract_id: int, payload: ReviseAction, *, owner: str | None = None
+    ) -> dict:
         """rejected → draft。重置审批节点为 waiting，等待改单后重新 submit（迁移 7）。"""
 
         async def _do(session: AsyncSession) -> dict:
-            contract = await self._locked_contract(session, contract_id, expected_version=None)
+            contract = await self._locked_contract(
+                session, contract_id, expected_version=None, owner=owner
+            )
             old = contract.status
             new = transition(old, "revise")
             # 重置整条审批链（此前可能有 approved/rejected/skipped 节点）。
@@ -348,13 +367,20 @@ class ContractService:
 
     # ---------------------------------------------------------------- 内部工具
     async def _locked_contract(
-        self, session: AsyncSession, contract_id: int, *, expected_version: int | None
+        self,
+        session: AsyncSession,
+        contract_id: int,
+        *,
+        expected_version: int | None,
+        owner: str | None = None,
     ) -> Contract:
-        """行锁读合同 + 版本校验。
+        """行锁读合同 + 版本校验 + 所有权校验（B3 Day4）。
 
-        `with_for_update` 的作用：把「读 version → 校验 → 写 version」放进同一把行锁，
-        杜绝两个并发请求同时通过校验。它不是悲观锁的「锁住等用户」——
-        事务只持锁几毫秒（校验 + 三表写入），用户思考时间发生在事务之外。
+        owner 语义（越权闭环的核心取舍，详表见 backend-month.md §6.4）：
+        - None = 旧 API-Key 通道（服务间调用，信任域内，不校验）；
+        - 字符串 = JWT 用户名，与 contracts.created_by 不符 → 403 FORBIDDEN。
+          403 而非 404 的取舍：内部演示系统排障友好优先；资源不存在仍是
+          404（先判存在再判权——攻击者拿不到"它存在但我无权"之外的信号）。
         """
         contract = await session.get(Contract, contract_id, with_for_update=True)
         if contract is None:
@@ -362,6 +388,12 @@ class ContractService:
                 code="CONTRACT_NOT_FOUND",
                 message=f"合同不存在：id={contract_id}",
                 status_code=404,
+            )
+        if owner is not None and contract.created_by != owner:
+            raise AppError(
+                code="FORBIDDEN",
+                message=f"合同 {contract_id} 不属于 {owner}，拒绝操作",
+                status_code=403,
             )
         if expected_version is not None and contract.version != expected_version:
             raise AppError(

@@ -17,9 +17,10 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
 
+from app.biz import auth
 from app.biz.schemas import (
     ApprovalAction,
     ContractCreate,
@@ -31,6 +32,7 @@ from app.biz.schemas import (
 )
 from app.biz.service import ContractService
 from app.core.deps import RequestIdDep
+from app.core.errors import AppError
 from app.core.security import require_api_key
 
 router = APIRouter(
@@ -38,6 +40,50 @@ router = APIRouter(
     tags=["contracts"],
     dependencies=[Depends(require_api_key)],
 )
+
+
+def get_jwt_owner(
+    authorization: str | None = Header(default=None),
+) -> str | None:
+    """从 Bearer token 解出 owner（JWT sub）。
+
+    ⚠ 这个函数的参数注解**不能用 `Annotated[str | None, Header()]` 形态**：
+    本模块顶部有 `from __future__ import annotations`（PEP 563 延迟求值），
+    Annotated 里的注解被字符串化成 ForwardRef，嵌套依赖（Depends 里包
+    Header）的解析在 FastAPI/Pydantic 组合下拿不到真实类型——实测现象是
+    依赖被执行但 authorization 恒为 None（探针实锤），openapi 生成时
+    PydanticUserError: 'is not fully defined'。
+    用 `str | None = Header(default=None)` 直接形态绕开延迟求值。
+
+    三种结果：
+    - 有效 access token → username（写路径按它做所有权校验，403 依据）；
+    - 无 Authorization 头 → None（旧 API-Key 通道，信任域内不校验）；
+    - 带头但 token 坏 → 401（与 /auth/me 同形状——带了就验，验不过拒绝，
+      绝不静默降级成 API-Key 通道：降级 = 攻击者扔掉坏 token 就绕过校验）。
+    """
+    if not authorization:
+        return None
+    if not authorization.startswith("Bearer "):
+        raise AppError(
+            code="UNAUTHORIZED",
+            message="Authorization 必须是 Bearer 形态",
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        payload = auth.decode_token(token, expected_type="access")
+    except auth.TokenError as exc:
+        raise AppError(
+            code="UNAUTHORIZED",
+            message=str(exc),
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    return payload["sub"]
+
+
+OwnerDep = Annotated[str | None, Depends(get_jwt_owner)]
 
 
 def get_contract_service() -> ContractService:
@@ -76,58 +122,73 @@ async def create_customer(
     return JSONResponse(status_code=201, content=data, headers=_idem_header(request, replayed))
 
 
+@router.get("/_owner_probe")
+async def owner_probe(
+    authorization: Annotated[str | None, Header()] = None, owner: OwnerDep = None
+) -> dict:
+    """DEBUG：直接路由参数 vs 嵌套依赖的 Header 对比。"""
+    print(f"[probe-direct] authorization = {authorization!r}")
+    return {"direct": authorization}
+
+
 @router.post("/contracts", status_code=201, response_model=ContractOut)
 async def create_contract(
-    payload: ContractCreate, request: Request, request_id: RequestIdDep, service: ServiceDep
+    payload: ContractCreate,
+    request: Request,
+    request_id: RequestIdDep,
+    service: ServiceDep,
+    owner: OwnerDep,
 ) -> ContractOut:
     """建合同（draft，预生成审批节点）。客户不存在 404，单号重复 409。"""
     data, replayed = await service.create_contract(
-        payload, idempotency_key=request.headers.get("Idempotency-Key")
+        payload, idempotency_key=request.headers.get("Idempotency-Key"), created_by=owner or "api"
     )
     return JSONResponse(status_code=201, content=data, headers=_idem_header(request, replayed))
 
 
 @router.post("/contracts/{contract_id}/submit", response_model=ContractOut)
-async def submit_contract(contract_id: int, request: Request, service: ServiceDep) -> ContractOut:
+async def submit_contract(
+    contract_id: int, request: Request, service: ServiceDep, owner: OwnerDep
+) -> ContractOut:
     """draft → pending。提交人从请求体拿不到（无 body），用头或默认。"""
     actor = request.headers.get("X-Actor", "system")
-    data = await service.submit(contract_id, actor)
+    data = await service.submit(contract_id, actor, owner=owner)
     return JSONResponse(status_code=200, content=data)
 
 
 @router.post("/contracts/{contract_id}/approve", response_model=ContractOut)
 async def approve_contract(
-    contract_id: int, payload: ApprovalAction, service: ServiceDep
+    contract_id: int, payload: ApprovalAction, service: ServiceDep, owner: OwnerDep
 ) -> ContractOut:
     """通过当前节点。非末节点 → 仍 pending；末节点 → approved。版本冲突 409。"""
-    data = await service.approve(contract_id, payload)
+    data = await service.approve(contract_id, payload, owner=owner)
     return JSONResponse(status_code=200, content=data)
 
 
 @router.post("/contracts/{contract_id}/reject", response_model=ContractOut)
 async def reject_contract(
-    contract_id: int, payload: ApprovalAction, service: ServiceDep
+    contract_id: int, payload: ApprovalAction, service: ServiceDep, owner: OwnerDep
 ) -> ContractOut:
     """驳回：pending → rejected，余下节点 skipped。"""
-    data = await service.reject(contract_id, payload)
+    data = await service.reject(contract_id, payload, owner=owner)
     return JSONResponse(status_code=200, content=data)
 
 
 @router.post("/contracts/{contract_id}/cancel", response_model=ContractOut)
 async def cancel_contract(
-    contract_id: int, payload: ApprovalAction, service: ServiceDep
+    contract_id: int, payload: ApprovalAction, service: ServiceDep, owner: OwnerDep
 ) -> ContractOut:
     """撤回：draft|pending → cancelled。pending 已有人决策则 409。"""
-    data = await service.cancel(contract_id, payload)
+    data = await service.cancel(contract_id, payload, owner=owner)
     return JSONResponse(status_code=200, content=data)
 
 
 @router.post("/contracts/{contract_id}/revise", response_model=ContractOut)
 async def revise_contract(
-    contract_id: int, payload: ReviseAction, service: ServiceDep
+    contract_id: int, payload: ReviseAction, service: ServiceDep, owner: OwnerDep
 ) -> ContractOut:
     """重提：rejected → draft，审批链重置。"""
-    data = await service.revise(contract_id, payload)
+    data = await service.revise(contract_id, payload, owner=owner)
     return JSONResponse(status_code=200, content=data)
 
 

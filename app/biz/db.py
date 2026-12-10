@@ -66,6 +66,27 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _create_engine_kwargs() -> dict:
+    """引擎构造参数。测试环境（BIZ_DB_POOL_NULLPOOL=1）用 NullPool。
+
+    为什么：aiomysql 的池化连接绑定创建它的 asyncio 循环——pytest 里
+    TestClient 的 portal 循环每测试新建，而引擎是进程级单例（lru_cache），
+    第二个测试的循环 checkout 到第一个循环的连接时 pre_ping 当场崩
+    （self._loop._proactor.send，'NoneType' object has no attribute
+    'send'）。NullPool 每次 checkout 新建、归还即弃，无跨循环状态——
+    测试正确性优先于连接复用；生产不用它（池收益是真实的）。
+    """
+    if os.environ.get("BIZ_DB_POOL_NULLPOOL", "").strip() == "1":
+        from sqlalchemy import pool as sa_pool
+
+        return {"poolclass": sa_pool.NullPool}
+    return {
+        "pool_size": _int_env(POOL_SIZE_ENV, DEFAULT_POOL_SIZE),
+        "pool_pre_ping": True,
+        "pool_recycle": 3600,
+    }
+
+
 @lru_cache(maxsize=1)
 def get_engine() -> AsyncEngine:
     """进程级唯一的 async 引擎。url 缺失时抛错 —— 配置错误挡在启动时。"""
@@ -77,12 +98,7 @@ def get_engine() -> AsyncEngine:
             "本模块只支持 MySQL（并发/ENUM/外键行为必须在 MySQL 上验证），"
             "不要用 SQLite 替代 —— 见 docs/module-contract-approval.md 提醒 1。"
         )
-    return create_async_engine(
-        url,
-        pool_size=_int_env(POOL_SIZE_ENV, DEFAULT_POOL_SIZE),
-        pool_pre_ping=True,  # MySQL 8 小时断连（wait_timeout）用 pre_ping 自愈
-        pool_recycle=3600,
-    )
+    return create_async_engine(url, **_create_engine_kwargs())
 
 
 @lru_cache(maxsize=1)
