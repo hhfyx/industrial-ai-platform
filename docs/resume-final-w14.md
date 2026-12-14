@@ -1,43 +1,45 @@
-# 黄浩锋简历
+# 黄浩锋简历 · v6（版式=v5.1，技能=分级+实测数字）
 
 黄浩锋
 男 | 21岁 | 15989527280 | 1792472354@qq.com
 AI 应用开发实习生 | 期望城市：广州
 
-## 个人优势
+个人优势
 
 - 后端三件套实测派：MySQL 事务与乐观锁、Redis 分布式限流与锁、EXPLAIN 索引调优——每个数字都有失败实验做对照
 - AI 工程化：RAG 全链路 + LangGraph Agent，120 条黄金集评测，成本对账抓出 45% 低估——AI 是不确定组件，确定性组件是兜底它的地基
 
-## 专业技能
+专业技能
 
 LLM 应用：RAG 全链路（切分实测、bge 向量、BM25+向量 RRF 混合、Cross-Encoder 精排）；评测体系（黄金集防泄漏、Recall@k / MRR、拒答三分类、LLM-as-judge + 人工校准 30/30）；Agent 工程（LangGraph 状态图、工具调用、检查点与人机中断）；模型接入（OpenAI 兼容 API、SSE 流式、重试降级、Token 成本对账）
 
-后端与数据：MySQL 5 表设计与事务一致性——20 并发 approve 恰好 1 成功 19 拒绝；EXPLAIN 索引调优实测 filesort→索引倒扫 27 倍；隔离级别双 session 实证；Redis 分布式限流 Lua 原子化——双进程共享配额 30/40；分布式锁 SET NX EX 加 Lua 校验释放；JWT 双 token 认证验签 0.041ms；所有权越权矩阵全 403
+数据库与缓存：熟悉 MySQL 索引、事务、锁和慢 SQL 分析——EXPLAIN 实测 10 万行 filesort→索引倒扫 27 倍；熟悉隔离级别语义并双 session 实证快照读与当前读、间隙锁；熟悉 Redis 五种数据结构、分布式限流、分布式锁与 Lua——双进程共享配额实测恰好 30，二级缓存 TTL 抖动加熔断
 
-工程：Python（asyncio / Pydantic v2 / FastAPI）、Docker 含 GPU 直通与多实例 nginx 编排、GitHub Actions、pytest 1500+ 条测试、ruff + pre-commit
+语言与框架：熟悉 Python asyncio 与 FastAPI，能处理 Pydantic v2 校验、SQLAlchemy 2.0 异步会话与 Alembic 迁移；理解 AI 应用工程化——JWT bcrypt 双 token 认证、登录限流 5 败锁 15min、所有权越权矩阵测试全 403
+
+工程：熟悉 Git 分支管理与 GitHub Actions CI；熟悉 Docker 多实例 nginx 编排与 GPU 直通；pytest 1500+ 条测试离线全绿；ruff + pre-commit
 
 算法：PyTorch、SD + LoRA 微调、YOLO、OpenCV
 
-## 教育经历
+教育经历
 
 广州城市理工学院　本科　人工智能　2023-2027
 
 专业排名: 前5%
 主修课程: 数据结构、Python、自动控制理论、计算机视觉、图像处理
 
-## 项目经历
+项目经历
 
 **合同审批模块——MySQL 深水区与安全闭环　作者　2026.12**
 
 github.com/hhfyx/industrial-ai-platform/blob/main/docs/module-contract-approval.md
 MySQL 8 / SQLAlchemy 2.0 / Alembic / Redis / FastAPI
 
-企业审批业务全链路：5 表建模、5 态状态机纯函数、金额阈值路由两级审批；单事务改三表 + expected_version 校验；Redis 分布式限流与分布式锁；EXPLAIN 索引调优；JWT 双 token 认证；所有权越权矩阵。
+在 10 万行合同数据、nginx 轮询双实例部署下，为解决多审批人并发覆盖与接口安全，设计并实现企业审批业务全链路：5 表建模、5 态状态机纯函数、金额阈值路由两级审批；通过单事务三表一致性、Redis 分布式限流与锁、JWT 认证与所有权校验落地，边界不含前端页面与权限管理后台；上线形态以慢查询日志、1507 条测试与双实例压测控制风险。
 
-- **事务与并发**：单事务改三表——20 并发 approve 恰好 1 成功、19 个 409、审计日志只多 1 条（MySQL 活体测试）；对照实验证明真并发——串行 409 的 message 读到新快照，并发 19 人全是同一瞬间
-- **Redis 分布式**：固定窗口限流 Lua 原子化，双进程共享配额恰好 30——本地桶超发 40；分布式锁误删事故可复现并修复为 uuid token + Lua 校验释放；nginx 轮询双实例压测，限流/缓存/锁三项跨实例共享逐条实测
-- **MySQL 深水区**：10 万行真实分布造数；EXPLAIN 实测 filesort→索引倒扫 16.3→0.6ms、覆盖索引 110→0.7ms；慢查询日志常开压测 7405 请求零真慢查询；隔离级别双 session 实证快照读 vs 当前读、间隙锁阻塞 2s
+- **事务与并发**：审批在一个事务里改节点、主表、审计日志三张表——20 并发 approve 恰好 1 成功、19 个 409、日志只多 1 条，MySQL 活体测试；对照实验证明真并发——串行第 2 次的 409 message 读到新快照，并发 19 人的 message 全是同一瞬间
+- **Redis 分布式**：固定窗口限流 Lua 原子化，双进程共享配额恰好 30——本地桶超发 40；分布式锁误删事故可复现——A 超时误删 B 的锁导致 C 破互斥——修复为 uuid token + Lua 校验释放；nginx 轮询双实例压测，限流/缓存/锁三项跨实例共享逐条实测
+- **MySQL 深水区**：10 万行真实分布造数；EXPLAIN 实测 filesort→索引倒扫 16.3→0.6ms、覆盖索引 110→0.7ms；慢查询日志常开压测 7405 请求零真慢查询——热点路径全部走索引；隔离级别双 session 实证快照读 vs 当前读、间隙锁阻塞 2s
 - **安全闭环**：JWT + bcrypt 双 token 认证，验签实测 0.041ms/次——双实例压测 P95 变化 <5%；登录限流 5 败锁 15min；所有权越权矩阵全 403 红测试先行；SQL 注入防线与越权防线正交
 
 **文档知识库 RAG 平台——检索→Agent→可观测　作者　2026.09-2026.11**
@@ -45,7 +47,7 @@ MySQL 8 / SQLAlchemy 2.0 / Alembic / Redis / FastAPI
 github.com/hhfyx/industrial-ai-platform
 Python / FastAPI / LangGraph / bge / ChromaDB / Streamlit / Docker
 
-从零构建“切分→混合检索→精排→引用生成”全链路并服务化，自建 120 条黄金集完成量化评测与失败归因；公网 demo 在线。
+在 13 份企业文档、公网可访问的条件下，为解决文档检索慢与 LLM 回答无依据，从零构建“切分→混合检索→精排→引用生成”全链路并服务化（鉴权/限流/缓存/双容器编排），自建 120 条黄金集完成量化评测与失败归因；负责数据接入、检索链路与离线评测，不含前端；公网 demo 在线，免费层降级为字面检索，降级显式可见，灰度与回滚由版本化 tag 与语料指纹控制。
 
 - **评测体系**：120 条黄金集（80 事实/20 多跳/20 拒答），题源来自 13 份未参与调参的文档；Recall@5 56.0%、MRR 0.427；答案正确率随检索命中层数单调衰减 67%→38%→15%——检索质量决定生成上限
 - **四层消融**：精排 +17.5pp 但延迟 119ms→17.5s（×147）；混合检索 −5pp；对照全部 p>0.05，不显著即不上线
