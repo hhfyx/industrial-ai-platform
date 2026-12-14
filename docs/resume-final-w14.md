@@ -1,4 +1,4 @@
-# 黄浩锋简历 · v6（版式=v5.1，技能=分级+实测数字）
+﻿# 黄浩锋简历 · v6（版式=v5.1，技能=分级+实测数字）
 
 黄浩锋
 男 | 21岁 | 15989527280 | 1792472354@qq.com
@@ -25,7 +25,7 @@ LLM 应用：RAG 全链路（切分实测、bge 向量、BM25+向量 RRF 混合�
 
 项目经历
 
-**合同审批模块——MySQL 深水区与安全闭环　作者　2026.12**
+**合同审批模块——MySQL 深水区与安全闭环　独立开发　2026.12**
 
 github.com/hhfyx/industrial-ai-platform/blob/main/docs/module-contract-approval.md
 MySQL 8 / SQLAlchemy 2.0 / Alembic / Redis / FastAPI
@@ -37,7 +37,7 @@ MySQL 8 / SQLAlchemy 2.0 / Alembic / Redis / FastAPI
 - **MySQL 深水区**：10 万行真实分布造数；EXPLAIN 实测 filesort→索引倒扫 16.3→0.6ms、覆盖索引 110→0.7ms；慢查询日志常开压测 7405 请求零真慢查询——热点路径全部走索引；隔离级别双 session 实证快照读 vs 当前读、间隙锁阻塞 2s
 - **安全闭环**：JWT + bcrypt 双 token 认证，验签实测 0.041ms/次——双实例压测 P95 变化 <5%；登录限流 5 败锁 15min；所有权越权矩阵全 403 红测试先行；SQL 注入防线与越权防线正交
 
-**文档知识库 RAG 平台——检索→Agent→可观测　作者　2026.09-2026.11**
+**文档知识库 RAG 平台——检索→Agent→可观测　独立开发　2026.09-2026.11**
 
 github.com/hhfyx/industrial-ai-platform
 Python / FastAPI / LangGraph / bge / ChromaDB / Streamlit / Docker
@@ -49,7 +49,7 @@ Python / FastAPI / LangGraph / bge / ChromaDB / Streamlit / Docker
 - **Agent 层**：LangGraph 四工具+检查点+人机中断（副作用恰好一次）；20 任务评测 5 轮成功率 70%–100%；6 个不可完成任务编造 0 例
 - **可观测**：trace 三级埋点（12 span/请求）+逐笔成本账本——对账抓出 LLM 入口漏埋、成本低估 45%；MCP Server 五道闸，5 条攻击全拒
 
-**缺陷图像生成服务——SD+LoRA·异步队列　作者　2026.04-2026.06**
+**缺陷图像生成服务——SD+LoRA·异步队列　独立开发　2026.04-2026.06**
 
 github.com/hhfyx/industrial-ai-platform/blob/main/docs/README-generator.md
 Python / FastAPI / diffusers / PEFT / Docker GPU 直通
