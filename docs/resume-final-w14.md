@@ -4,11 +4,6 @@
 男 | 21岁 | 15989527280 | 1792472354@qq.com
 AI 应用开发实习生 | 期望城市：广州
 
-个人优势
-
-- 后端三件套实测派：MySQL 事务与乐观锁、Redis 分布式限流与锁、EXPLAIN 索引调优——每个数字都有失败实验做对照
-- AI 工程化：RAG 全链路 + LangGraph Agent，120 条黄金集评测，成本对账抓出 45% 低估——AI 是不确定组件，确定性组件是兜底它的地基
-
 专业技能
 
 LLM 应用：RAG 全链路（切分实测、bge 向量、BM25+向量 RRF 混合、Cross-Encoder 精排）；评测体系（黄金集防泄漏、Recall@k / MRR、拒答三分类、LLM-as-judge + 人工校准 30/30）；Agent 工程（LangGraph 状态图、工具调用、检查点与人机中断）；模型接入（OpenAI 兼容 API、SSE 流式、重试降级、Token 成本对账）
